@@ -13,6 +13,7 @@
 //! ```
 
 mod a11y;
+mod access;
 mod aria;
 mod catalog;
 mod checks;
@@ -68,6 +69,9 @@ pub enum Error {
     InvalidUrl(String),
     #[error("failed to fetch {url}: {reason}")]
     Fetch { url: String, reason: String },
+    /// [`Options::public_addresses_only`] 일 때, 대상 페이지나 그 페이지가 넘긴 주소가 공개 인터넷 주소가 아님
+    #[error("not a public address: {0}")]
+    NotPublic(String),
 }
 
 /// 점검 옵션. `Options::default()` 로 만든 뒤 필요한 필드만 바꿔 쓴다.
@@ -101,6 +105,9 @@ pub struct Options {
     pub page_samples: usize,
     /// 같은 호스트에 동시에 보내는 요청 수 (0 은 1 로 본다). 약한 서버에서 요청이 실패하면 낮춘다.
     pub per_host_concurrency: usize,
+    /// 공개 인터넷 주소의 80·443 포트에만 접속 (기본 꺼짐). 다른 사람이 입력한 주소를 서버에서 점검할 때 켠다.
+    /// 이름이 가리키는 IP, 리다이렉트, 페이지에 적힌 링크까지 모두 검사하고 환경 변수의 프록시는 쓰지 않는다.
+    pub public_addresses_only: bool,
     /// IndexNow 키. 지정하면 `https://호스트/{키}.txt` 키 파일을 확인한다 (키 파일 이름은 비밀이라 찾아낼 수 없음)
     pub indexnow_key: Option<String>,
 }
@@ -119,6 +126,7 @@ impl Default for Options {
             page_samples: 10,
             check_resources: true,
             per_host_concurrency: fetch::PER_HOST_CONCURRENCY,
+            public_addresses_only: false,
             indexnow_key: None,
         }
     }
@@ -158,8 +166,12 @@ impl Checker {
     }
 
     pub async fn check(&self, input: &str) -> Result<Report, Error> {
+        let run = access::PUBLIC_ONLY.scope(
+            self.options.public_addresses_only,
+            Box::pin(self.run(input)),
+        );
         fetch::HOST_CONCURRENCY
-            .scope(self.options.per_host_concurrency, Box::pin(self.run(input)))
+            .scope(self.options.per_host_concurrency, run)
             .await
     }
 
@@ -1193,20 +1205,19 @@ fn host_variant(base: &Url) -> Option<Url> {
 
 /// 자동 압축 해제를 끈 클라이언트로 요청해 서버가 실제로 보낸 Content-Encoding 을 확인한다.
 async fn probe_encoding(ua: &str, timeout: Duration, url: &Url) -> Result<Option<String>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(ua)
-        .timeout(timeout)
+    let client = crate::access::client_builder(ua, timeout)
         .gzip(false)
         .brotli(false)
         .build()
         .expect("http client");
     let _permit = fetch::host_permit(url.as_str()).await;
-    let res = client
-        .get(url.as_str())
-        .header(reqwest::header::ACCEPT_ENCODING, "gzip, br")
-        .send()
-        .await
-        .map_err(fetch::describe_owned)?;
+    let res = crate::access::execute(
+        client
+            .get(url.as_str())
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip, br"),
+    )
+    .await
+    .map_err(fetch::describe_owned)?;
     Ok(res
         .headers()
         .get(reqwest::header::CONTENT_ENCODING)
