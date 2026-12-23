@@ -1,8 +1,0 @@
-{
-  "changes": {
-    "crates/devup-access-checker/Cargo.toml": "Patch",
-    "crates/devup-access-checker-cli/Cargo.toml": "Patch"
-  },
-  "note": "공유 태그가 body 에 있으면 알리고, imagesrcset 만 쓴 이미지 preload 를 인식하고, Crawl-delay 를 지원하는 크롤러의 robots.txt 그룹을 따로 읽고, 호스트별 동시 요청 수를 정할 수 있게 한다.",
-  "date": "2026-12-23T10:30:00.000000Z"
-}
