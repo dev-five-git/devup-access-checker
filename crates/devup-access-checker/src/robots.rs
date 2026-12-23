@@ -14,9 +14,60 @@ struct Group {
     rules: Vec<Rule>,
 }
 
+/// 규칙 줄이 나온 뒤의 `User-agent` 부터 새 그룹이 되도록 모은다.
+#[derive(Debug, Clone, Default)]
+struct Groups {
+    done: Vec<Group>,
+    current: Option<Group>,
+    last_was_agent: bool,
+}
+
+impl Groups {
+    fn agent(&mut self, token: &str) {
+        if !self.last_was_agent {
+            self.done.extend(self.current.take());
+        }
+        self.current
+            .get_or_insert_with(Group::default)
+            .agents
+            .push(token.to_string());
+        self.last_was_agent = true;
+    }
+
+    fn end_agents(&mut self) {
+        self.last_was_agent = false;
+    }
+
+    fn rule(&mut self, rule: Rule) {
+        if let Some(g) = self.current.as_mut() {
+            g.rules.push(rule);
+        }
+    }
+
+    fn agents(&self) -> String {
+        self.current
+            .as_ref()
+            .map(|g| g.agents.join(","))
+            .unwrap_or_default()
+    }
+
+    fn finish(mut self) -> Vec<Group> {
+        self.done.extend(self.current.take());
+        self.done
+    }
+}
+
+/// `Crawl-delay` 를 지원한다고 문서에 적은 크롤러 (Bing, Anthropic).
+///
+/// RFC 9309 와 Google 은 `Crawl-delay` 를 모르는 줄로 건너뛰므로, 규칙 없이 이 줄만 있는
+/// 그룹은 다음 그룹과 합쳐진다. 지원하는 크롤러에게는 이 줄이 규칙이라 그룹이 여기서 끝난다.
+const CRAWL_DELAY_FAMILIES: [&str; 5] = ["bingbot", "msnbot", "claudebot", "claude", "anthropic"];
+
 #[derive(Debug, Clone, Default)]
 pub struct Robots {
     groups: Vec<Group>,
+    /// `Crawl-delay` 도 그룹을 끝내는 규칙으로 읽은 결과
+    delay_groups: Vec<Group>,
     /// `Sitemap:` 지시자 값
     pub sitemaps: Vec<String>,
     /// (user-agent 목록, Crawl-delay 값)
@@ -42,8 +93,8 @@ pub struct Robots {
 impl Robots {
     pub fn parse(body: &str) -> Self {
         let mut robots = Robots::default();
-        let mut current: Option<Group> = None;
-        let mut last_was_agent = false;
+        let mut groups = Groups::default();
+        let mut delay_groups = Groups::default();
 
         for raw in body.lines() {
             let line = raw.split('#').next().unwrap_or_default().trim();
@@ -57,9 +108,6 @@ impl Robots {
             let value = value.trim();
             match key.as_str() {
                 "user-agent" => {
-                    if !last_was_agent && let Some(g) = current.take() {
-                        robots.groups.push(g);
-                    }
                     // Google: 제품 토큰 뒤의 텍스트(`Googlebot/2.1`)는 무시한다
                     let token = if value.starts_with('*') {
                         "*".to_string()
@@ -70,15 +118,13 @@ impl Robots {
                             .unwrap_or_default()
                             .to_ascii_lowercase()
                     };
-                    current
-                        .get_or_insert_with(Group::default)
-                        .agents
-                        .push(token);
-                    last_was_agent = true;
+                    groups.agent(&token);
+                    delay_groups.agent(&token);
                 }
                 "allow" | "disallow" => {
-                    last_was_agent = false;
-                    robots.orphan_rules += usize::from(current.is_none());
+                    groups.end_agents();
+                    delay_groups.end_agents();
+                    robots.orphan_rules += usize::from(groups.current.is_none());
                     if !value.is_empty() {
                         let problem = if !(value.starts_with('/') || value.starts_with('*')) {
                             Some("경로가 / 로 시작하지 않음")
@@ -96,13 +142,13 @@ impl Robots {
                             ));
                         }
                     }
-                    if let Some(g) = current.as_mut()
-                        && !value.is_empty()
-                    {
-                        g.rules.push(Rule {
+                    if !value.is_empty() {
+                        let rule = Rule {
                             allow: key == "allow",
                             pattern: value.to_string(),
-                        });
+                        };
+                        groups.rule(rule.clone());
+                        delay_groups.rule(rule);
                     }
                 }
                 "sitemap" => {
@@ -118,17 +164,13 @@ impl Robots {
                     }
                 }
                 "crawl-delay" => {
-                    let agents = current
-                        .as_ref()
-                        .map(|g| g.agents.join(","))
-                        .unwrap_or_default();
-                    robots.crawl_delays.push((agents, value.to_string()));
+                    delay_groups.end_agents();
+                    robots
+                        .crawl_delays
+                        .push((delay_groups.agents(), value.to_string()));
                 }
                 "content-signal" | "content-usage" => {
-                    let agents = current
-                        .as_ref()
-                        .map(|g| g.agents.join(","))
-                        .unwrap_or_default();
+                    let agents = groups.agents();
                     let list = if key == "content-signal" {
                         &mut robots.content_signals
                     } else {
@@ -147,14 +189,14 @@ impl Robots {
                     robots.unsupported.push(line.to_string())
                 }
                 _ => {
-                    last_was_agent = false;
+                    groups.end_agents();
+                    delay_groups.end_agents();
                     robots.invalid_lines.push(line.to_string());
                 }
             }
         }
-        if let Some(g) = current {
-            robots.groups.push(g);
-        }
+        robots.groups = groups.finish();
+        robots.delay_groups = delay_groups.finish();
         robots
     }
 
@@ -167,8 +209,13 @@ impl Robots {
     /// `token` 크롤러가 `path` 에 접근 가능한지.
     pub fn is_allowed(&self, token: &str, path: &str) -> bool {
         let token = token.to_ascii_lowercase();
-        let mut selected: Vec<&Group> = self
-            .groups
+        let family = token.split('-').next().unwrap_or_default();
+        let groups = if CRAWL_DELAY_FAMILIES.contains(&family) {
+            &self.delay_groups
+        } else {
+            &self.groups
+        };
+        let mut selected: Vec<&Group> = groups
             .iter()
             .filter(|g| g.agents.contains(&token))
             .collect();
@@ -176,23 +223,20 @@ impl Robots {
         if selected.is_empty()
             && let Some((family, _)) = token.split_once('-')
         {
-            selected = self
-                .groups
+            selected = groups
                 .iter()
                 .filter(|g| g.agents.iter().any(|a| a == family))
                 .collect();
         }
         // Applebot 은 자기 그룹이 없으면 Googlebot 규칙을 따른다 (Apple 문서)
         if selected.is_empty() && token == "applebot" {
-            selected = self
-                .groups
+            selected = groups
                 .iter()
                 .filter(|g| g.agents.iter().any(|a| a == "googlebot"))
                 .collect();
         }
         if selected.is_empty() {
-            selected = self
-                .groups
+            selected = groups
                 .iter()
                 .filter(|g| g.agents.iter().any(|a| a == "*"))
                 .collect();
@@ -311,6 +355,35 @@ Sitemap: https://example.com/sitemap.xml # main
         );
         assert_eq!(r.crawl_delays, vec![("yeti".to_string(), "10".to_string())]);
         assert_eq!(r.invalid_lines, vec!["Disalow: /x", "hello world"]);
+    }
+
+    #[test]
+    fn crawl_delay_ends_the_group_only_for_crawlers_that_support_it() {
+        // 서울대 robots.txt 와 같은 모양. bingbot 에는 Crawl-delay 만 있다.
+        let r = Robots::parse(
+            "User-agent: bingbot\nCrawl-Delay:30\n\nUser-agent: Amazonbot\nDisallow: /\n\n\
+             User-agent: ClaudeBot\nCrawl-delay: 5\nDisallow: /private\n\nUser-agent: *\nAllow: /\n",
+        );
+        assert!(r.is_allowed("Bingbot", "/"));
+        assert!(!r.is_allowed("Amazonbot", "/"));
+        assert!(r.is_allowed("ClaudeBot", "/"));
+        assert!(!r.is_allowed("ClaudeBot", "/private"));
+        assert!(r.has_group_for("bingbot"));
+        assert_eq!(
+            r.crawl_delays,
+            [
+                ("bingbot".to_string(), "30".to_string()),
+                ("claudebot".to_string(), "5".to_string())
+            ]
+        );
+        // Google 은 Crawl-delay 를 건너뛰어 다음 그룹과 합친다
+        let google = Robots::parse(
+            "User-agent: Googlebot\nCrawl-delay: 5\nUser-agent: Amazonbot\nDisallow: /\n",
+        );
+        assert!(!google.is_allowed("Googlebot", "/"));
+        // 사이에 규칙이 없으면 Bing 도 같은 그룹이다
+        let shared = Robots::parse("User-agent: bingbot\nUser-agent: Amazonbot\nDisallow: /\n");
+        assert!(!shared.is_allowed("bingbot", "/"));
     }
 
     #[test]

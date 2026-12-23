@@ -4885,7 +4885,10 @@ fn search_checks(o: &mut Out, i: &Inputs, robots: &Result<Robots, String>) {
         "body 안에 있는 head 전용 요소",
         Presence::from_bool(!s.head_in_body.is_empty()),
         list(&s.head_in_body),
-        Some("title·description·robots·인증 meta·canonical 은 head 안에 있어야 인식".into()),
+        Some(
+            "title·description·robots·인증 meta·canonical·og·twitter 는 head 안에 있어야 인식"
+                .into(),
+        ),
     );
     let squash = |t: &str| {
         t.split_whitespace()

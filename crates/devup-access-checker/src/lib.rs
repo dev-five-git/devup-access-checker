@@ -99,6 +99,8 @@ pub struct Options {
     pub check_resources: bool,
     /// 여러 페이지 표본 크롤링 페이지 수 (0 = 생략). sitemap 을 우선 쓰고 부족하면 내부 링크로 채운다.
     pub page_samples: usize,
+    /// 같은 호스트에 동시에 보내는 요청 수 (0 은 1 로 본다). 약한 서버에서 요청이 실패하면 낮춘다.
+    pub per_host_concurrency: usize,
     /// IndexNow 키. 지정하면 `https://호스트/{키}.txt` 키 파일을 확인한다 (키 파일 이름은 비밀이라 찾아낼 수 없음)
     pub indexnow_key: Option<String>,
 }
@@ -116,6 +118,7 @@ impl Default for Options {
             internal_link_samples: 10,
             page_samples: 10,
             check_resources: true,
+            per_host_concurrency: fetch::PER_HOST_CONCURRENCY,
             indexnow_key: None,
         }
     }
@@ -155,6 +158,12 @@ impl Checker {
     }
 
     pub async fn check(&self, input: &str) -> Result<Report, Error> {
+        fetch::HOST_CONCURRENCY
+            .scope(self.options.per_host_concurrency, Box::pin(self.run(input)))
+            .await
+    }
+
+    async fn run(&self, input: &str) -> Result<Report, Error> {
         let started = Instant::now();
         let target = normalize_url(input)?;
         let opts = &self.options;
@@ -1191,6 +1200,7 @@ async fn probe_encoding(ua: &str, timeout: Duration, url: &Url) -> Result<Option
         .brotli(false)
         .build()
         .expect("http client");
+    let _permit = fetch::host_permit(url.as_str()).await;
     let res = client
         .get(url.as_str())
         .header(reqwest::header::ACCEPT_ENCODING, "gzip, br")

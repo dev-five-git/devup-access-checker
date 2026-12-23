@@ -262,10 +262,18 @@ pub fn extract(html: &str, page_url: &Url) -> PageFacts {
 
     for l in doc.select(&LINK) {
         let rels = rel_tokens(&l);
-        let Some(href) = attr(&l, "href").map(str::trim).filter(|h| !h.is_empty()) else {
+        let has = |r: &str| rels.iter().any(|x| x == r);
+        let filled = |name: &str| attr(&l, name).map(str::trim).filter(|v| !v.is_empty());
+        let Some(href) = filled("href") else {
+            // 이미지 preload 는 href 없이 imagesrcset 만 쓸 수 있다 (HTML 명세)
+            if has("preload")
+                && filled("as").is_some_and(|v| v.eq_ignore_ascii_case("image"))
+                && filled("imagesrcset").is_some()
+            {
+                f.image_preloads += 1;
+            }
             continue;
         };
-        let has = |r: &str| rels.iter().any(|x| x == r);
         if has("canonical") && f.canonical.is_none() {
             f.canonical = Some(href.to_string());
         }
@@ -400,6 +408,9 @@ mod tests {
             <link rel="alternate" hreflang="en" href="/en">
             <link rel="preload" as="font" href="/a.woff2">
             <link as="image" rel="preload" href="/a.png">
+            <link rel="preload" as="image" imagesrcset="/a.png 1x, /b.png 2x">
+            <link rel="preload" as="image" imagesrcset=" ">
+            <link rel="preload" as="font" imagesrcset="/a.png 1x">
             <link rel="alternate" type="application/rss+xml" href="/feed.xml">
             <meta http-equiv="refresh" content="0; url=/ko">
         </head><body></body></html>"#;
@@ -419,7 +430,7 @@ mod tests {
                 href: "/en".into()
             }]
         );
-        assert_eq!((f.font_preloads, f.image_preloads), (1, 1));
+        assert_eq!((f.font_preloads, f.image_preloads), (1, 2));
         assert_eq!(f.feeds, vec!["/feed.xml"]);
         assert_eq!(f.meta_refresh.as_deref(), Some("0; url=/ko"));
     }
