@@ -1538,3 +1538,18 @@ async fn statement_mobile_icons_and_vulnerable_js() {
         Presence::NotApplicable
     );
 }
+
+#[tokio::test]
+async fn public_addresses_only_refuses_this_machine() {
+    let s = site().await;
+    let local = s.uri().replace("127.0.0.1", "localhost");
+    let checker = Checker::new(opts(|o| o.public_addresses_only = true));
+    for url in [s.uri(), local] {
+        let err = checker.check(&url).await.unwrap_err();
+        assert!(
+            matches!(err, devup_access_checker::Error::NotPublic(_)),
+            "{err}"
+        );
+    }
+    assert!(s.received_requests().await.unwrap().is_empty());
+}
