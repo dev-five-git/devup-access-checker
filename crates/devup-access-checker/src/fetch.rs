@@ -10,6 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 use crate::Error;
+use crate::access::{RequestError, client_builder, execute};
 
 /// 같은 호스트에 동시에 보내는 요청 수 상한의 기본값 (순간 폭주로 인한 차단·timeout 방지).
 pub const PER_HOST_CONCURRENCY: usize = 8;
@@ -54,13 +55,15 @@ static TRACE: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("DEVUP_ACCESS_CHECKER_TRACE").is_some());
 
 /// 호스트별 동시 요청 수를 제한하고, 연결 실패는 한 번 재시도한다 (timeout·DNS 실패는 재시도하지 않음).
-async fn send(client: &Client, method: Method, url: &str) -> Result<Response, reqwest::Error> {
+///
+/// 응답 없이 연결이 끊긴 요청도 한 번 더 보낸다. GET·HEAD 뿐이라 다시 보내도 안전하다.
+async fn send(client: &Client, method: Method, url: &str) -> Result<Response, RequestError> {
     let waited = Instant::now();
     let _permit = host_permit(url).await;
     let started = Instant::now();
     let mut retried = false;
     loop {
-        let result = client.request(method.clone(), url).send().await;
+        let result = execute(client.request(method.clone(), url)).await;
         if *TRACE {
             eprintln!(
                 "[devup-access-checker] {method} {url} wait={}ms took={}ms {}",
@@ -73,7 +76,9 @@ async fn send(client: &Client, method: Method, url: &str) -> Result<Response, re
             );
         }
         match result {
-            Err(e) if !retried && e.is_connect() && !e.is_timeout() && !is_dns_error(&e) => {
+            Err(RequestError::Http(e))
+                if !retried && e.is_request() && !e.is_timeout() && !is_dns_error(&e) =>
+            {
                 retried = true;
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
@@ -100,15 +105,15 @@ fn is_dns_error(e: &reqwest::Error) -> bool {
 }
 
 /// `map_err` 에 함수로 넘기기 위한 [`describe`].
-pub(crate) fn describe_owned(e: reqwest::Error) -> String {
-    describe(&e)
+pub(crate) fn describe_owned(e: impl Into<RequestError>) -> String {
+    describe(&e.into())
 }
 
-pub(crate) async fn send_get(client: &Client, url: &str) -> Result<Response, reqwest::Error> {
+pub(crate) async fn send_get(client: &Client, url: &str) -> Result<Response, RequestError> {
     send(client, Method::GET, url).await
 }
 
-pub(crate) async fn send_head(client: &Client, url: &str) -> Result<Response, reqwest::Error> {
+pub(crate) async fn send_head(client: &Client, url: &str) -> Result<Response, RequestError> {
     send(client, Method::HEAD, url).await
 }
 
@@ -142,10 +147,7 @@ pub struct Page {
 
 /// 대상 페이지용 클라이언트: 인증서 확인을 위해 TLS 정보를 함께 받는다.
 pub fn build_page_client(user_agent: &str, timeout: Duration) -> Client {
-    Client::builder()
-        .user_agent(user_agent)
-        .timeout(timeout)
-        .redirect(Policy::limited(10))
+    client_builder(user_agent, timeout)
         .gzip(true)
         .brotli(true)
         .tls_info(true)
@@ -154,36 +156,32 @@ pub fn build_page_client(user_agent: &str, timeout: Duration) -> Client {
 }
 
 pub fn build_client(user_agent: &str, timeout: Duration) -> Client {
-    Client::builder()
-        .user_agent(user_agent)
-        .timeout(timeout)
-        .redirect(Policy::limited(10))
+    client_builder(user_agent, timeout)
         .gzip(true)
         .brotli(true)
         .build()
         .expect("reqwest client build")
 }
 
-fn describe(e: &reqwest::Error) -> String {
-    if e.is_timeout() {
-        "timeout".into()
-    } else if e.is_connect() {
-        format!("connect: {e}")
-    } else if e.is_redirect() {
-        "too many redirects".into()
-    } else {
-        e.to_string()
+fn describe(e: &RequestError) -> String {
+    match e {
+        RequestError::NotPublic => "not a public address".into(),
+        RequestError::Http(e) if e.is_timeout() => "timeout".into(),
+        RequestError::Http(e) if e.is_connect() => format!("connect: {e}"),
+        RequestError::Http(e) if e.is_redirect() => "too many redirects".into(),
+        RequestError::Http(e) => e.to_string(),
     }
 }
 
 pub async fn fetch_page(client: &Client, url: &Url) -> Result<Page, Error> {
     let started = Instant::now();
-    let res = send_get(client, url.as_str())
-        .await
-        .map_err(|e| Error::Fetch {
+    let res = send_get(client, url.as_str()).await.map_err(|e| match e {
+        RequestError::NotPublic => Error::NotPublic(url.to_string()),
+        e => Error::Fetch {
             url: url.to_string(),
             reason: describe(&e),
-        })?;
+        },
+    })?;
     let status = res.status().as_u16();
     let final_url = res.url().clone();
     let headers = res.headers().clone();
@@ -199,7 +197,7 @@ pub async fn fetch_page(client: &Client, url: &Url) -> Result<Page, Error> {
     let mut truncated = false;
     while let Some(chunk) = res.chunk().await.map_err(|e| Error::Fetch {
         url: url.to_string(),
-        reason: describe(&e),
+        reason: describe_owned(e),
     })? {
         buf.extend_from_slice(&chunk);
         if buf.len() >= MAX_PAGE_BYTES {
@@ -417,7 +415,7 @@ pub async fn probe_file(client: &Client, url: &Url, expected: Expected) -> FileP
             Ok(None) => break,
             Err(e) => {
                 probe.status_code = Some(status);
-                probe.error = Some(describe(&e));
+                probe.error = Some(describe_owned(e));
                 return probe;
             }
         }
@@ -545,9 +543,7 @@ pub async fn redirect_chain(
     url: &Url,
     max: usize,
 ) -> Result<Vec<Hop>, String> {
-    let client = Client::builder()
-        .user_agent(ua)
-        .timeout(timeout)
+    let client = crate::access::client_builder(ua, timeout)
         .redirect(Policy::none())
         .build()
         .expect("http client");
@@ -680,9 +676,7 @@ pub async fn first_hop(
     timeout: Duration,
     url: &Url,
 ) -> Result<(u16, Option<String>, bool), String> {
-    let client = Client::builder()
-        .user_agent(ua)
-        .timeout(timeout)
+    let client = crate::access::client_builder(ua, timeout)
         .redirect(Policy::none())
         .build()
         .expect("http client");
@@ -706,12 +700,13 @@ pub async fn cors_probe(
     origin: &str,
 ) -> Result<(Option<String>, bool), String> {
     let _permit = host_permit(url.as_str()).await;
-    let res = client
-        .get(url.as_str())
-        .header(reqwest::header::ORIGIN, origin)
-        .send()
-        .await
-        .map_err(describe_owned)?;
+    let res = crate::access::execute(
+        client
+            .get(url.as_str())
+            .header(reqwest::header::ORIGIN, origin),
+    )
+    .await
+    .map_err(describe_owned)?;
     let h = res.headers();
     Ok((
         h.get(reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN)
@@ -729,20 +724,19 @@ pub async fn raw_encoding(
     timeout: Duration,
     url: &Url,
 ) -> Result<(u16, Option<String>), String> {
-    let client = Client::builder()
-        .user_agent(ua)
-        .timeout(timeout)
+    let client = crate::access::client_builder(ua, timeout)
         .gzip(false)
         .brotli(false)
         .build()
         .expect("http client");
     let _permit = host_permit(url.as_str()).await;
-    let res = client
-        .get(url.as_str())
-        .header(reqwest::header::ACCEPT_ENCODING, "gzip, br")
-        .send()
-        .await
-        .map_err(describe_owned)?;
+    let res = crate::access::execute(
+        client
+            .get(url.as_str())
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip, br"),
+    )
+    .await
+    .map_err(describe_owned)?;
     Ok((
         res.status().as_u16(),
         res.headers()
@@ -887,7 +881,7 @@ pub async fn conditional_status(
         req = req.header(reqwest::header::IF_MODIFIED_SINCE, l);
     }
     let _permit = host_permit(url.as_str()).await;
-    let res = req.send().await.map_err(describe_owned)?;
+    let res = execute(req).await.map_err(describe_owned)?;
     Ok(res.status().as_u16())
 }
 
@@ -1013,6 +1007,41 @@ mod tests {
         assert_eq!(HOST_CONCURRENCY.scope(0, async { permits() }).await, 1);
     }
 
+    /// 첫 연결은 응답 없이 끊고, 그 뒤로는 연결을 유지한다며 응답하는 서버. 받은 연결 수를 센다.
+    async fn dropping_server() -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while sock.read(&mut buf).await.is_ok_and(|n| n > 0) && !first {
+                        let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                        let _ = sock.write_all(ok).await;
+                    }
+                });
+            }
+        });
+        (url, accepted)
+    }
+
+    #[tokio::test]
+    async fn dropped_connections_are_retried_and_never_reused() {
+        let (url, accepted) = dropping_server().await;
+        let client = client();
+        // 첫 연결이 끊겨 한 번 더 보낸다
+        let res = send_get(&client, url.as_str()).await.unwrap();
+        assert_eq!(res.text().await.unwrap(), "ok");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // 서버가 유지한다고 한 연결도 다시 쓰지 않는다
+        send_get(&client, url.as_str()).await.unwrap();
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
     #[test]
     fn idle_host_limits_are_evicted() {
         for i in 0..300 {
@@ -1074,6 +1103,7 @@ mod tests {
         // 그 외 (잘못된 URL)
         let e = send_get(&client(), "not a url").await.unwrap_err();
         assert!(!describe(&e).is_empty());
+        assert_eq!(describe(&RequestError::NotPublic), "not a public address");
     }
 
     #[tokio::test]

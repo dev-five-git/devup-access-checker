@@ -57,13 +57,25 @@ if report.get("geo.llms_txt").map(|c| c.presence) == Some(Presence::Missing) { /
 
 공개 API는 `Checker`, `Options`, `Report`, `Check`, `Presence`, `Category`, `Error`, `CATALOG`, `normalize_url`입니다. 파싱·요청 모듈은 내부 구현이라 공개하지 않습니다. `Options`·`Report`·`Check`·`Category`·`Error`는 `#[non_exhaustive]`라서, 이후 버전에서 필드나 분류가 추가되어도 호환성이 깨지지 않습니다. `Options`는 `Options::default()`로 만든 뒤 필드를 바꿔 씁니다.
 
+### 다른 사람이 입력한 주소를 점검할 때
+
+공개된 서비스에서 방문자가 입력한 주소를 점검한다면 `Options::public_addresses_only`를 켭니다. 사내망, 이 서버 자신, 클라우드 메타데이터 주소에 접속하지 못하게 공개 인터넷 주소의 80·443 포트에만 요청합니다. 이름이 가리키는 IP는 연결 직전에 확인하고, 리다이렉트와 페이지에 적힌 링크도 똑같이 검사합니다. 대상 페이지가 막히면 `Error::NotPublic`을 돌려줍니다. 전체 시간은 `tokio::time::timeout`으로 감싸 제한합니다.
+
+```rust
+let mut opts = Options::default();
+opts.public_addresses_only = true;
+
+let checker = Checker::new(opts);
+let report = tokio::time::timeout(Duration::from_secs(15), checker.check(input)).await??;
+```
+
 ## 대상 페이지가 차단되거나 리다이렉트될 때
 
 - **클라이언트 측 리다이렉트:** 지연 5초 이하의 meta refresh와, 본문이 거의 없는 페이지의 `location.href = "..."` · `location.replace("...")`는 검색엔진처럼 따라가서 최종 페이지를 분석합니다(최대 3회). 따라간 기록은 `transport.meta_refresh_redirect` · `transport.js_redirect`에 남습니다.
 - **차단·오류 페이지:** 대상 페이지가 2xx가 아니거나 봇 차단 페이지(Cloudflare, Akamai, F5, Imperva 등)이면 리포트의 `blocked`에 사유가 들어갑니다. 이때 페이지 HTML·헤더에서 나온 항목은 모두 `unknown`이 됩니다. 실제 페이지를 보지 못했는데 "없음"으로 판정하지 않기 위해서입니다. robots.txt·sitemap 같은 사이트 파일 항목은 그대로 판정합니다.
 - **부속 요청의 차단:** robots.txt·llms.txt·표본 페이지 등이 봇 차단 페이지로 돌아오면 "없음"이 아니라 `unknown`입니다. AI 크롤러 User-Agent 요청이 차단 페이지를 받으면 `geo.ua_access.*`는 `missing`이고, 값의 `challenge`에 공급자가 남습니다.
 - **해석 규칙:** 상대 링크는 `<base href>`가 있으면 그것을 기준으로 해석합니다. 문자 인코딩은 BOM → `Content-Type` charset → `<meta charset>` 순으로 정하므로 EUC-KR 페이지도 그대로 읽습니다. robots.txt 규칙은 경로와 쿼리를 함께 보고, 한글 경로는 퍼센트 인코딩해 비교합니다. sitemap index는 첫 하위 sitemap(`.xml.gz` 포함)의 페이지를 표본으로 씁니다.
-- **요청 예절과 속도:** 같은 호스트에는 동시에 최대 8개 요청만 보내고(`--concurrency`, `Options::per_host_concurrency`로 조절), 연결 실패는 한 번 재시도합니다(timeout·DNS 실패는 재시도하지 않음). 대상 페이지 본문은 15MB까지만 받습니다. 서로 의존하지 않는 요청은 모두 동시에 보내며, `http://` 확인은 5초 안에 끝냅니다. `DEVUP_ACCESS_CHECKER_TRACE=1` 환경 변수를 주면 요청별 대기·소요 시간을 stderr로 출력합니다.
+- **요청 예절과 속도:** 같은 호스트에는 동시에 최대 8개 요청만 보내고(`--concurrency`, `Options::per_host_concurrency`로 조절), 연결이 실패하거나 응답 없이 끊기면 한 번 재시도합니다(timeout·DNS 실패는 재시도하지 않음). 말없이 연결을 끊는 서버에서도 결과가 같도록 연결을 재사용하지 않습니다. 대상 페이지 본문은 15MB까지만 받습니다. 서로 의존하지 않는 요청은 모두 동시에 보내며, `http://` 확인은 5초 안에 끝냅니다. `DEVUP_ACCESS_CHECKER_TRACE=1` 환경 변수를 주면 요청별 대기·소요 시간을 stderr로 출력합니다.
 
 ## Presence
 
