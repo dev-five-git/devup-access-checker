@@ -67,6 +67,21 @@ const HEAD_ONLY_META: &[&str] = &[
     "google-site-verification",
 ];
 
+/// 공유 미리보기 태그. body 에 있으면 읽지 못하는 서비스가 있어 항목마다 알린다.
+const SHARE_META: &[&str] = &[
+    "og:title",
+    "og:description",
+    "og:image",
+    "og:url",
+    "og:type",
+    "og:site_name",
+    "og:locale",
+    "twitter:card",
+    "twitter:title",
+    "twitter:description",
+    "twitter:image",
+];
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchFacts {
     /// `<link rel=canonical>` href 원문
@@ -153,21 +168,27 @@ pub fn extract(doc: &Html, base: &Url) -> SearchFacts {
         }
         let meta_name = get("name").map(str::to_ascii_lowercase).unwrap_or_default();
         if in_body(&el) {
-            let head_only = match name {
-                "title" => true,
-                "meta" => HEAD_ONLY_META.contains(&meta_name.as_str()),
-                "link" => tokens.contains(&"canonical"),
-                _ => false,
+            let property = get("property")
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let what = match name {
+                "title" => Some(name.to_string()),
+                "meta" if SHARE_META.contains(&property.as_str()) => {
+                    Some(format!("meta[property={property}]"))
+                }
+                "meta"
+                    if HEAD_ONLY_META.contains(&meta_name.as_str())
+                        || SHARE_META.contains(&meta_name.as_str()) =>
+                {
+                    Some(format!("meta[name={meta_name}]"))
+                }
+                "link" if tokens.contains(&"canonical") => Some("link[rel=canonical]".into()),
+                _ => None,
             };
-            if head_only {
-                let what = if name == "meta" {
-                    format!("meta[name={meta_name}]")
-                } else if name == "link" {
-                    "link[rel=canonical]".into()
-                } else {
-                    name.to_string()
-                };
-                push(&mut f.head_in_body, &what);
+            if let Some(what) = what
+                && !f.head_in_body.contains(&what)
+            {
+                f.head_in_body.push(what);
             }
         }
         if name == "meta" && meta_name == "naver" {
@@ -421,6 +442,7 @@ mod tests {
 <meta name="naver" content="nosublinks"><meta property="og:image" content="a.jpg" socialonly>
 <script src="/app.js?v=1712345678"></script><script src="/main.3f2a9c1d.js"></script><script src="https://cdn.x.com/a.js?v=1712345678"></script>
 <script src="/b.js?v=2"></script><script src="/c.js?v=20250613"></script><script src="/d.js?h=3f2a9c1d"></script></head><body><title>본문 제목</title><meta name="description" content="x"><meta name="viewport" content="x">
+<meta property="OG:Title" content="x"><meta property="og:title" content="y"><meta name="twitter:card" content="summary"><meta property="og:video" content="x">
 <link rel="canonical" href="/z"><svg><title>아이콘</title></svg>
 <a href="#!/faq">해시뱅</a><a href="/#/product">해시 라우트</a><a href="#top">위로</a><a href="https://b.com/#!/x">외부</a>
 <a href="goPage(1, 'news')">함수</a><a href="#" onclick="go()">클릭</a><a href="javascript:go()">js</a>
@@ -435,7 +457,13 @@ mod tests {
         assert_eq!(f.favicons[0].0, "shortcut icon");
         assert_eq!(
             f.head_in_body,
-            ["title", "meta[name=description]", "link[rel=canonical]"]
+            [
+                "title",
+                "meta[name=description]",
+                "meta[property=og:title]",
+                "meta[name=twitter:card]",
+                "link[rel=canonical]"
+            ]
         );
         assert_eq!(f.naver_meta.as_deref(), Some("nosublinks"));
         assert!(f.og_image_socialonly && f.rdfa);

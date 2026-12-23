@@ -39,6 +39,9 @@ struct Cli {
     /// 여러 페이지 표본 수 (0 = 생략)
     #[arg(long, default_value_t = 10)]
     pages: usize,
+    /// 같은 호스트에 동시에 보내는 요청 수
+    #[arg(long, default_value_t = 8)]
+    concurrency: usize,
     /// IndexNow 키 (지정하면 키 파일을 확인)
     #[arg(long)]
     indexnow_key: Option<String>,
@@ -112,6 +115,7 @@ async fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> std::io::R
     opts.check_transport = !cli.no_transport;
     opts.page_samples = cli.pages;
     opts.check_resources = !cli.no_resources;
+    opts.per_host_concurrency = cli.concurrency;
     opts.indexnow_key = cli.indexnow_key.clone();
     let checker = Checker::new(opts);
 

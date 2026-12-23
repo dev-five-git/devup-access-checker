@@ -6,18 +6,30 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use reqwest::{Client, Method, Response, header::HeaderMap, redirect::Policy};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 use crate::Error;
 
-/// 같은 호스트에 동시에 보내는 요청 수 상한 (순간 폭주로 인한 차단·timeout 방지).
-const PER_HOST_CONCURRENCY: usize = 8;
+/// 같은 호스트에 동시에 보내는 요청 수 상한의 기본값 (순간 폭주로 인한 차단·timeout 방지).
+pub const PER_HOST_CONCURRENCY: usize = 8;
 
-static HOST_LIMITS: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> =
-    LazyLock::new(Default::default);
+tokio::task_local! {
+    /// 이번 점검의 `Options::per_host_concurrency`.
+    pub static HOST_CONCURRENCY: usize;
+}
+
+/// (호스트, 상한) → 남은 자리
+type HostLimits = HashMap<(String, usize), Arc<Semaphore>>;
+
+/// 같은 상한을 쓰는 점검끼리는 프로세스 전체에서 자리를 나눠 쓴다.
+static HOST_LIMITS: LazyLock<Mutex<HostLimits>> = LazyLock::new(Default::default);
 
 fn host_limit(url: &str) -> Arc<Semaphore> {
+    let permits = HOST_CONCURRENCY
+        .try_with(|n| *n)
+        .unwrap_or(PER_HOST_CONCURRENCY)
+        .max(1);
     let host = Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
@@ -27,9 +39,14 @@ fn host_limit(url: &str) -> Arc<Semaphore> {
     if map.len() > 256 {
         map.retain(|_, s| Arc::strong_count(s) > 1);
     }
-    map.entry(host)
-        .or_insert_with(|| Arc::new(Semaphore::new(PER_HOST_CONCURRENCY)))
+    map.entry((host, permits))
+        .or_insert_with(|| Arc::new(Semaphore::new(permits)))
         .clone()
+}
+
+/// 차례가 올 때까지 기다린다. 돌려받은 값을 버리면 자리가 난다.
+pub(crate) async fn host_permit(url: &str) -> Option<OwnedSemaphorePermit> {
+    host_limit(url).acquire_owned().await.ok()
 }
 
 /// `DEVUP_ACCESS_CHECKER_TRACE=1` 이면 요청마다 대기·소요 시간을 stderr 로 출력한다.
@@ -38,9 +55,8 @@ static TRACE: LazyLock<bool> =
 
 /// 호스트별 동시 요청 수를 제한하고, 연결 실패는 한 번 재시도한다 (timeout·DNS 실패는 재시도하지 않음).
 async fn send(client: &Client, method: Method, url: &str) -> Result<Response, reqwest::Error> {
-    let limit = host_limit(url);
     let waited = Instant::now();
-    let _permit = limit.acquire_owned().await.ok();
+    let _permit = host_permit(url).await;
     let started = Instant::now();
     let mut retried = false;
     loop {
@@ -689,6 +705,7 @@ pub async fn cors_probe(
     url: &Url,
     origin: &str,
 ) -> Result<(Option<String>, bool), String> {
+    let _permit = host_permit(url.as_str()).await;
     let res = client
         .get(url.as_str())
         .header(reqwest::header::ORIGIN, origin)
@@ -719,6 +736,7 @@ pub async fn raw_encoding(
         .brotli(false)
         .build()
         .expect("http client");
+    let _permit = host_permit(url.as_str()).await;
     let res = client
         .get(url.as_str())
         .header(reqwest::header::ACCEPT_ENCODING, "gzip, br")
@@ -868,6 +886,7 @@ pub async fn conditional_status(
     if let Some(l) = last_modified {
         req = req.header(reqwest::header::IF_MODIFIED_SINCE, l);
     }
+    let _permit = host_permit(url.as_str()).await;
     let res = req.send().await.map_err(describe_owned)?;
     Ok(res.status().as_u16())
 }
@@ -985,6 +1004,14 @@ mod tests {
 
     const CHALLENGE: &str =
         "<!doctype html><html><head><title>Just a moment...</title></head></html>";
+
+    #[tokio::test]
+    async fn concurrency_follows_the_option_of_the_running_check() {
+        let permits = || host_limit("http://limit.example/").available_permits();
+        assert_eq!(permits(), PER_HOST_CONCURRENCY);
+        assert_eq!(HOST_CONCURRENCY.scope(2, async { permits() }).await, 2);
+        assert_eq!(HOST_CONCURRENCY.scope(0, async { permits() }).await, 1);
+    }
 
     #[test]
     fn idle_host_limits_are_evicted() {
